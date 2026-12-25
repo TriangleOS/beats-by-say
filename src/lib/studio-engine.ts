@@ -1,5 +1,5 @@
 /**
- * Studio engine: recorded instrumentals from ACE-Step 1.5 (MIT) and stems from HT-Demucs (MIT), served by
+ * Studio engine: recorded instrumentals from ACE-Step 1.5 XL (MIT) and stems from HT-Demucs (MIT), served by
  * the free "Beats by Say engine" Space on Hugging Face ZeroGPU (`space/` in this repo has its code).
  *
  * The browser calls the Space directly, so GPU time comes from each visitor's own free daily allowance
@@ -58,8 +58,9 @@ export function engineBrief(
  * Hugging Face account have a few minutes a day, so requests stay small and the longest beats get one take.
  */
 export function gpuRequest(seconds: number, takes: number, plan = true) {
-  // Measured: about 5 s of planning and 1 s of diffusion and decoding per 30 s take; 2-3x headroom.
-  return Math.min(120, Math.floor(12 + seconds * Math.max(1, takes) * (0.05 + (plan ? 0.2 : 0))));
+  // Measured with the XL DiT and 4B planner: about 0.17 s of planning and 0.02 s of diffusion and
+  // decoding per second of audio, plus 2 s. About 2.5x headroom.
+  return Math.min(120, Math.floor(12 + seconds * Math.max(1, takes) * (0.04 + (plan ? 0.25 : 0))));
 }
 export function takesFor(seconds: number, budget = 60) {
   return gpuRequest(seconds, 2) <= budget ? 2 : 1;
@@ -137,7 +138,7 @@ async function endpoints(): Promise<Record<string, number>> {
 export async function engineReady(): Promise<boolean> {
   try {
     const eps = await endpoints();
-    return "generate" in eps && "separate" in eps;
+    return "generate" in eps && "separate" in eps && "song" in eps;
   } catch {
     return false;
   }
@@ -243,4 +244,49 @@ export async function separateTake(takeId: string, onStatus: OnStatus): Promise<
       "other";
     return { ...f, source, role: SOURCE_ROLE[source] ?? "music" };
   });
+}
+
+/* ------------------------------------------------------------------- songs */
+
+/** ACE-Step's section tags for an arrangement's section names ("Verse 1" -> [Verse]). */
+export function sectionTag(name: string): string {
+  const n = name.toLowerCase();
+  if (/pre.?chorus|build/.test(n)) return "[Pre-Chorus]";
+  if (/chorus|hook/.test(n)) return "[Chorus]";
+  if (/verse/.test(n)) return "[Verse]";
+  if (/bridge|break/.test(n)) return "[Bridge]";
+  if (/intro/.test(n)) return "[Intro]";
+  if (/outro|end/.test(n)) return "[Outro]";
+  if (/drop/.test(n)) return "[Drop]";
+  return "[Instrumental]";
+}
+
+/**
+ * The song's lyrics field: the artist's own lyrics when given (a guide vocal is sung from them),
+ * otherwise the arrangement as bare section tags, which shapes an instrumental song.
+ */
+export function songLyrics(sections: { name: string }[], words = ""): string {
+  if (words.trim()) return words.trim().slice(0, 4000);
+  return sections.map((s) => sectionTag(s.name)).join("\n\n");
+}
+
+/** Songs are one take, up to 4 minutes. */
+export const SONG_MAX_SECONDS = 240;
+
+export type SongTake = Take & { vocal: boolean };
+
+export async function generateSong(
+  brief: Brief,
+  lyrics: string,
+  seconds: number,
+  onStatus: OnStatus,
+): Promise<SongTake[]> {
+  const length = Math.round(Math.min(Math.max(seconds, 30), SONG_MAX_SECONDS));
+  const [out, info] = await call(
+    "song",
+    [brief.caption, lyrics, brief.bpm, brief.key, length, true, -1],
+    onStatus,
+  );
+  const meta = (info ?? {}) as { takes?: string[]; vocal?: boolean };
+  return files(out).map((f, i) => ({ ...f, id: meta.takes?.[i] ?? "", vocal: !!meta.vocal }));
 }

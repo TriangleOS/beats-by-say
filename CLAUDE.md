@@ -14,8 +14,8 @@ Beats by Say, voice-first beat making for recording artists, part of Triangle OS
   `AI` binding), behind a signed-in check
   (`src/lib/user.server.ts`). Audio is synthesised and rendered in the browser (`src/lib/engine/dsp.ts`).
   Voice briefs use the browser's speech recognition (`src/lib/speech.ts`).
-- Studio engine (`src/lib/studio-engine.ts`, `StudioEnginePanel.tsx`): recorded instrumentals from ACE-Step 1.5
-  (MIT) and stems from HT-Demucs (MIT), served by the free ZeroGPU Space `TriangleOS/beatsbysay-engine` (code in
+- Studio engine (`src/lib/studio-engine.ts`, `StudioEnginePanel.tsx`): beats and full songs from ACE-Step 1.5 XL
+  with the 4B planner (MIT; `/generate` for beats, `/song` for songs with section tags or lyrics) and stems from HT-Demucs (MIT), served by the free ZeroGPU Space `TriangleOS/beatsbysay-engine` (code in
   `space/`, URL in `VITE_ENGINE_SPACE_URL`). The browser calls the Space directly (Gradio queue API), so GPU time
   comes from each visitor's own free Hugging Face allowance and nothing runs in the Worker; SayMaster then mixes
   and masters in the browser. No paid APIs. Keep the GPU request sizing in `gpuRequest()` and

@@ -21,6 +21,8 @@ import {
   type SongSection,
 } from "@/lib/render";
 import { SayMasterPanel } from "@/components/SayMasterPanel";
+import { StudioEnginePanel } from "@/components/StudioEnginePanel";
+import { SONG_MAX_SECONDS, engineReady, songLyrics } from "@/lib/studio-engine";
 import { VocalPicker } from "@/components/VocalPicker";
 import { dbToGain, peak, scale, sum } from "@/lib/saymaster/dsp";
 import { presetForGenre } from "@/lib/saymaster/presets";
@@ -38,7 +40,8 @@ export const Route = createFileRoute("/songwriter")({
       { property: "og:title", content: "Songwriter | Beats by Say" },
       {
         property: "og:description",
-        content: "Arrange a full instrumental song section by section and export it for the studio.",
+        content:
+          "Arrange a full instrumental song section by section and export it for the studio.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
@@ -71,8 +74,12 @@ function Songwriter() {
   const [player] = useState(() => new BeatPlayer());
   const [leads, setLeads] = useState<File[]>([]);
   const [backs, setBacks] = useState<File[]>([]);
+  const [lyrics, setLyrics] = useState("");
+  const [songJob, setSongJob] = useState<{ id: number; prompt: string } | null>(null);
 
   useEffect(() => () => player.stop(), [player]);
+  // Wakes the engine Space while the brief is being written.
+  useEffect(() => void engineReady(), []);
 
   useEffect(() => {
     if (!user) {
@@ -111,10 +118,19 @@ function Songwriter() {
       const nextSpec = beat.spec;
       setSpec(nextSpec);
       const result = await arrange({
-        data: { brief, title: nextSpec.title, bpm: nextSpec.bpm, key: nextSpec.key, token: session.access_token },
+        data: {
+          brief,
+          title: nextSpec.title,
+          bpm: nextSpec.bpm,
+          key: nextSpec.key,
+          token: session.access_token,
+        },
       });
       setSections(result.sections);
-      toast.success(`"${nextSpec.title}" arranged into ${result.sections.length} sections.`);
+      setSongJob({ id: Date.now(), prompt: brief.trim() });
+      toast.success(
+        `"${nextSpec.title}" arranged into ${result.sections.length} sections. The studio engine is recording it.`,
+      );
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Could not build the song.");
     } finally {
@@ -130,7 +146,13 @@ function Songwriter() {
     setWorking("arrange");
     try {
       const result = await arrange({
-        data: { brief: brief || spec.mood, title: spec.title, bpm: spec.bpm, key: spec.key, token: session.access_token },
+        data: {
+          brief: brief || spec.mood,
+          title: spec.title,
+          bpm: spec.bpm,
+          key: spec.key,
+          token: session.access_token,
+        },
       });
       setSections(result.sections);
       toast.success("New arrangement ready.");
@@ -141,7 +163,9 @@ function Songwriter() {
 
   function togglePart(index: number, part: SongPart) {
     setSections((prev) =>
-      prev.map((s, i) => (i === index ? { ...s, parts: { ...s.parts, [part]: !s.parts[part] } } : s)),
+      prev.map((s, i) =>
+        i === index ? { ...s, parts: { ...s.parts, [part]: !s.parts[part] } } : s,
+      ),
     );
   }
 
@@ -152,7 +176,11 @@ function Songwriter() {
   function addSection() {
     setSections((prev) => [
       ...prev,
-      { name: `Section ${prev.length + 1}`, bars: 8, parts: { drums: true, hats: true, bass: true, chords: true, melody: true } },
+      {
+        name: `Section ${prev.length + 1}`,
+        bars: 8,
+        parts: { drums: true, hats: true, bass: true, chords: true, melody: true },
+      },
     ]);
   }
 
@@ -193,9 +221,9 @@ function Songwriter() {
         <p className="section-label">Songwriter</p>
         <h1 className="mt-2 text-4xl md:text-5xl">Build the whole song</h1>
         <p className="mt-3 max-w-2xl text-sm text-muted-foreground">
-          Describe the record you hear. We write the beat, lay out the full structure (intro, verses,
-          choruses, bridge, outro) and hand you one instrumental WAV to sing or rap over. You can edit every
-          section before you download. Writing with AI needs a free account.
+          Describe the record you hear. We write the beat, lay out the full structure (intro,
+          verses, choruses, bridge, outro) and hand you one instrumental WAV to sing or rap over.
+          You can edit every section before you download. Writing with AI needs a free account.
         </p>
 
         <div className="mt-6 grid gap-3 border border-border bg-card p-5 md:grid-cols-[1fr_auto]">
@@ -205,6 +233,15 @@ function Songwriter() {
             rows={3}
             placeholder="e.g. a slow, moody UK R&B record about late nights, big chorus, sparse verses"
             className="rounded-sm border border-input bg-background p-3 text-sm outline-none focus:ring-2 focus:ring-ring"
+          />
+          <textarea
+            value={lyrics}
+            onChange={(e) => setLyrics(e.target.value)}
+            rows={4}
+            placeholder={
+              "Optional: your lyrics for a guide vocal, with [Verse] and [Chorus] tags.\nLeave empty for an instrumental song to record over."
+            }
+            className="rounded-sm border border-input bg-background p-3 text-sm outline-none focus:ring-2 focus:ring-ring md:col-start-1"
           />
           <Button
             type="button"
@@ -218,7 +255,9 @@ function Songwriter() {
 
         {saved.length > 0 && (
           <div className="mt-4 flex flex-wrap items-center gap-2">
-            <span className="text-xs text-muted-foreground uppercase">Start from a saved beat:</span>
+            <span className="text-xs text-muted-foreground uppercase">
+              Start from a saved beat:
+            </span>
             {saved.slice(0, 8).map((beat) => (
               <button
                 key={beat.id}
@@ -256,9 +295,15 @@ function Songwriter() {
                 disabled={working !== null}
                 onClick={() => void rearrange()}
               >
-                <Wand2 className="h-3.5 w-3.5" /> {working === "arrange" ? "Arranging..." : "Re-arrange"}
+                <Wand2 className="h-3.5 w-3.5" />{" "}
+                {working === "arrange" ? "Arranging..." : "Re-arrange"}
               </Button>
-              <Button type="button" size="sm" disabled={working !== null} onClick={() => void exportSong()}>
+              <Button
+                type="button"
+                size="sm"
+                disabled={working !== null}
+                onClick={() => void exportSong()}
+              >
                 <Download className="h-3.5 w-3.5" />
                 {working === "export" ? "Rendering..." : "Download full song"}
               </Button>
@@ -329,18 +374,43 @@ function Songwriter() {
           </Button>
         </section>
 
+        {songJob && (
+          <StudioEnginePanel
+            job={songJob}
+            spec={spec}
+            song={{
+              lyrics: songLyrics(sections, lyrics),
+              seconds: Math.min(SONG_MAX_SECONDS, Math.round(songLengthSeconds(spec, sections))),
+            }}
+          />
+        )}
+
         <SayMasterPanel
-          title="Master the full song"
+          title={songJob ? "Master the synth version" : "Master the full song"}
           description="Renders the whole arrangement as drums, bass and music stems, processes each one, mixes them with room for your vocal and masters the result. Record over the vocal-ready version; it lines up with the plain download."
           action="Master the song"
           defaultPreset={presetForGenre(spec.genre)}
           disabled={sections.length === 0}
           prepare={async (preset, onStage) => {
-            const stems = await renderSongRoleStems(spec, sections, (d, t) => onStage(`Rendering stems (${d}/${t})`));
+            const stems = await renderSongRoleStems(spec, sections, (d, t) =>
+              onStage(`Rendering stems (${d}/${t})`),
+            );
             // Unprocessed stems summed, brought down to a -1 dBFS peak so the comparison isn't clipped.
             const raw = sum(stems.drums, stems.bass, stems.music);
-            const before = new Blob([encodeWav(scale(raw, dbToGain(-1) / Math.max(peak(raw), 1e-9)), MASTER_RATE, 16) as BlobPart], { type: "audio/wav" });
-            return { job: { kind: "beat", name: slugify(spec.title), sr: MASTER_RATE, preset, stems }, before };
+            const before = new Blob(
+              [
+                encodeWav(
+                  scale(raw, dbToGain(-1) / Math.max(peak(raw), 1e-9)),
+                  MASTER_RATE,
+                  16,
+                ) as BlobPart,
+              ],
+              { type: "audio/wav" },
+            );
+            return {
+              job: { kind: "beat", name: slugify(spec.title), sr: MASTER_RATE, preset, stems },
+              before,
+            };
           }}
         />
 
@@ -355,9 +425,20 @@ function Songwriter() {
             onStage("Reading your vocals");
             const leadAudio = await Promise.all(leads.map((f) => decodeFile(f, MASTER_RATE)));
             const backAudio = await Promise.all(backs.map((f) => decodeFile(f, MASTER_RATE)));
-            const stems = await renderSongRoleStems(spec, sections, (d, t) => onStage(`Rendering stems (${d}/${t})`));
+            const stems = await renderSongRoleStems(spec, sections, (d, t) =>
+              onStage(`Rendering stems (${d}/${t})`),
+            );
             return {
-              job: { kind: "song", name: slugify(spec.title), sr: MASTER_RATE, preset, bpm: spec.bpm, stems, leads: leadAudio, backs: backAudio },
+              job: {
+                kind: "song",
+                name: slugify(spec.title),
+                sr: MASTER_RATE,
+                preset,
+                bpm: spec.bpm,
+                stems,
+                leads: leadAudio,
+                backs: backAudio,
+              },
             };
           }}
         >
