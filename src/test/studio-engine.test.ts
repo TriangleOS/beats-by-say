@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   SOURCE_ROLE,
+  sectionTag,
+  songLyrics,
   engineBrief,
   explain,
   gpuRequest,
@@ -24,7 +26,7 @@ describe("studio engine", () => {
   });
 
   it("keeps GPU requests inside a visitor's free daily allowance", () => {
-    expect(gpuRequest(60, 2)).toBe(42);
+    expect(gpuRequest(60, 2)).toBe(46);
     expect(takesFor(60)).toBe(2);
     expect(takesFor(120)).toBe(1);
     for (const s of [30, 60, 90, 120]) expect(gpuRequest(s, takesFor(s))).toBeLessThanOrEqual(60);
@@ -51,5 +53,15 @@ describe("studio engine", () => {
     expect(SOURCE_ROLE.drums).toBe("drums");
     expect(SOURCE_ROLE.bass).toBe("bass");
     expect(SOURCE_ROLE.other).toBe("music");
+  });
+
+  it("turns an arrangement into ACE-Step section tags, or keeps the artist's lyrics", () => {
+    expect(sectionTag("Verse 2")).toBe("[Verse]");
+    expect(sectionTag("Pre-chorus")).toBe("[Pre-Chorus]");
+    expect(sectionTag("Final chorus")).toBe("[Chorus]");
+    expect(songLyrics([{ name: "Intro" }, { name: "Chorus 1" }, { name: "Outro" }])).toBe(
+      "[Intro]\n\n[Chorus]\n\n[Outro]",
+    );
+    expect(songLyrics([{ name: "Intro" }], "[Verse]\nhello")).toBe("[Verse]\nhello");
   });
 });

@@ -32,8 +32,8 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(ROOT, "outputs")
 os.makedirs(OUT, exist_ok=True)
 
-DIT_MODEL = os.environ.get("BBS_DIT_MODEL", "acestep-v15-turbo")
-LM_MODEL = os.environ.get("BBS_LM_MODEL", "acestep-5Hz-lm-1.7B")
+DIT_MODEL = os.environ.get("BBS_DIT_MODEL", "acestep-v15-xl-turbo")  # XL (4B) DiT: the highest-quality turbo model
+LM_MODEL = os.environ.get("BBS_LM_MODEL", "acestep-5Hz-lm-4B")  # largest arrangement planner
 DEMUCS_MODEL = os.environ.get("BBS_DEMUCS_MODEL", "htdemucs_ft")
 
 print(f"Loading {DIT_MODEL} ...")
@@ -47,6 +47,12 @@ if not ok:
     raise RuntimeError(f"ACE-Step failed to load: {status}")
 
 lm = LLMHandler()
+_lm_dir = os.path.join(dit._get_checkpoint_dir(), LM_MODEL)
+if not os.path.exists(_lm_dir):
+    # The 4B planner lives in its own repo; the loader only fetches the ones in the unified repo.
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(repo_id=f"ACE-Step/{LM_MODEL}", local_dir=_lm_dir)
 # The flash-attn3 kernels it prefers have no build for ZeroGPU's Blackwell GPUs ("no kernel image"); SDPA runs everywhere.
 lm.get_best_attn_implementation = lambda: "sdpa"
 lm_status, lm_ok = lm.initialize(
@@ -75,25 +81,43 @@ def _clean(old_seconds: int = 3 * 3600) -> None:
                 pass
 
 
+def _gpu_seconds(seconds, takes, plan):
+    # Measured with the XL DiT and 4B planner: about 0.17 s of planning and 0.02 s of diffusion and decoding
+    # per second of audio, plus 2 s. About 2.5x headroom.
+    return int(min(120, 12 + float(seconds) * max(1, int(takes)) * (0.04 + (0.25 if plan else 0))))
+
+
 def _generate_seconds(caption, bpm, key, seconds, takes, plan, seed):
-    # Measured on ZeroGPU: about 5 s of planning and 1 s of diffusion and decoding per 30 s take. 2-3x headroom.
-    return int(min(120, 12 + float(seconds) * max(1, int(takes)) * (0.05 + (0.2 if plan else 0))))
+    return _gpu_seconds(seconds, takes, plan)
 
 
-@spaces.GPU(duration=_generate_seconds)
-def generate(caption: str, bpm: float, key: str, seconds: float, takes: int, plan: bool, seed: int):
-    """Records instrumental takes. Returns a list of FLAC files and the settings used."""
+def _song_seconds(caption, lyrics, bpm, key, seconds, plan, seed):
+    return _gpu_seconds(seconds, 1, plan)
+
+
+def _has_words(lyrics: str) -> bool:
+    """True when the lyrics hold sung words, not only [section] tags."""
+    for line in (lyrics or "").splitlines():
+        line = line.strip()
+        if line and not (line.startswith("[") and line.endswith("]")):
+            return True
+    return False
+
+
+def _record(caption, lyrics, bpm, key, seconds, takes, plan, seed, max_seconds):
     _clean()
     caption = (caption or "").strip()[:500]
     if not caption:
-        raise gr.Error("Describe the beat first.")
-    seconds = float(min(max(seconds or 60, 10), 180))
-    takes = int(min(max(takes or 2, 1), 2))
+        raise gr.Error("Describe the music first.")
+    lyrics = (lyrics or "").strip()[:4000]
+    vocal = _has_words(lyrics)
+    seconds = float(min(max(seconds or 60, 10), max_seconds))
+    takes = int(min(max(takes or 1, 1), 2))
     params = GenerationParams(
         task_type="text2music",
         caption=caption,
-        lyrics="[Instrumental]",
-        instrumental=True,
+        lyrics=lyrics if lyrics else "[Instrumental]",
+        instrumental=not vocal,
         bpm=int(bpm) if bpm and bpm > 0 else None,
         keyscale=(key or "").strip(),
         timesignature="4",
@@ -105,7 +129,7 @@ def generate(caption: str, bpm: float, key: str, seconds: float, takes: int, pla
         thinking=bool(plan) and lm.llm_initialized,
         use_cot_metas=False,
         use_cot_caption=False,
-        use_cot_language=False,
+        use_cot_language=vocal,
     )
     config = GenerationConfig(
         batch_size=takes,
@@ -124,7 +148,20 @@ def generate(caption: str, bpm: float, key: str, seconds: float, takes: int, pla
         take_id = uuid.uuid4().hex
         os.replace(path, os.path.join(OUT, f"{take_id}.flac"))
         ids.append(take_id)
-    return [os.path.join(OUT, f"{i}.flac") for i in ids], {"takes": ids, "model": DIT_MODEL, "planned": params.thinking}
+    info = {"takes": ids, "model": DIT_MODEL, "planner": LM_MODEL, "planned": params.thinking, "vocal": vocal}
+    return [os.path.join(OUT, f"{i}.flac") for i in ids], info
+
+
+@spaces.GPU(duration=_generate_seconds)
+def generate(caption: str, bpm: float, key: str, seconds: float, takes: int, plan: bool, seed: int):
+    """Records instrumental beat takes. Returns FLAC files and the settings used."""
+    return _record(caption, "", bpm, key, seconds, takes, plan, seed, max_seconds=180)
+
+
+@spaces.GPU(duration=_song_seconds)
+def song(caption: str, lyrics: str, bpm: float, key: str, seconds: float, plan: bool, seed: int):
+    """Records one full song. Lyrics with [section] tags shape the arrangement; sung words add a guide vocal."""
+    return _record(caption, lyrics, bpm, key, seconds, 1, plan, seed, max_seconds=240)
 
 
 def _separate_seconds(take_id: str):
@@ -166,7 +203,7 @@ def separate(take_id: str):
 with gr.Blocks(title="Beats by Say engine") as demo:
     gr.Markdown(
         "# Beats by Say engine\n"
-        "Instrumentals from [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) (MIT) and stems from "
+        "Beats and full songs from [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) (MIT) and stems from "
         "[HT-Demucs](https://github.com/adefossez/demucs) (MIT), for [beatsbysay.com](https://beatsbysay.com). "
         "Runs on Hugging Face ZeroGPU: each visitor's GPU time comes from their own free daily allowance."
     )
@@ -189,6 +226,25 @@ with gr.Blocks(title="Beats by Say engine") as demo:
     stem_files = gr.Files(label="Stems")
     stem_info = gr.JSON(label="Stem details")
     split.click(separate, [take_id], [stem_files, stem_info], api_name="separate")
+
+    gr.Markdown("## Full song")
+    song_caption = gr.Textbox(label="Caption", value="emotional R&B ballad, warm Rhodes, deep sub bass, crisp drums")
+    song_lyrics = gr.Textbox(label="Lyrics or [section] tags", lines=8, value="[Intro]\n\n[Verse]\n\n[Chorus]\n\n[Verse]\n\n[Chorus]\n\n[Outro]")
+    with gr.Row():
+        song_bpm = gr.Number(label="BPM", value=90)
+        song_key = gr.Textbox(label="Key", value="A minor")
+        song_seconds = gr.Slider(30, 240, value=120, step=5, label="Seconds")
+        song_plan = gr.Checkbox(value=True, label="Plan the arrangement (5Hz LM)")
+        song_seed = gr.Number(value=-1, label="Seed (-1 random)", precision=0)
+    song_go = gr.Button("Make the song", variant="primary")
+    song_files = gr.Files(label="Song")
+    song_info = gr.JSON(label="Song details")
+    song_go.click(
+        song,
+        [song_caption, song_lyrics, song_bpm, song_key, song_seconds, song_plan, song_seed],
+        [song_files, song_info],
+        api_name="song",
+    )
 
 demo.queue(max_size=40, default_concurrency_limit=1)
 demo.launch(server_name="0.0.0.0", server_port=7860, show_error=True, allowed_paths=[OUT])

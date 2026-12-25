@@ -10,10 +10,11 @@ import type { RoleStems } from "@/lib/saymaster/production";
 import {
   LENGTHS,
   engineBrief,
+  generateSong,
   generateTakes,
   separateTake,
   takesFor,
-  type Take,
+  type SongTake,
 } from "@/lib/studio-engine";
 
 async function fetchAudio(url: string): Promise<Blob> {
@@ -36,19 +37,24 @@ function add(a: Stereo | undefined, b: Stereo): Stereo {
   return out;
 }
 
+type Split = { stems: RoleStems; vocals: Stereo | null };
+
 /**
- * Recorded-quality takes for one brief from the free studio engine (ACE-Step 1.5 on Hugging Face), then
+ * Recorded-quality takes for one brief from the free studio engine (ACE-Step 1.5 XL on Hugging Face), then
  * stems (HT-Demucs) and SayMaster's mix and master, all without an account or a paid key.
+ * With `song`, it records one full-length song from the arrangement (and a guide vocal when lyrics are given).
  */
 export function StudioEnginePanel({
   job,
   spec,
+  song,
 }: {
   job: { id: number; prompt: string };
   spec: BeatSpec;
+  song?: { lyrics: string; seconds: number };
 }) {
   const [seconds, setSeconds] = useState<number>(60);
-  const [takes, setTakes] = useState<Take[]>([]);
+  const [takes, setTakes] = useState<SongTake[]>([]);
   const [chosen, setChosen] = useState<string | null>(null);
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
@@ -62,7 +68,9 @@ export function StudioEnginePanel({
     setChosen(null);
     setStatus("Connecting to the studio engine");
     try {
-      const out = await generateTakes(brief, length, setStatus);
+      const out = song
+        ? await generateSong(brief, song.lyrics, song.seconds, setStatus)
+        : (await generateTakes(brief, length, setStatus)).map((t) => ({ ...t, vocal: false }));
       if (!out.length) throw new Error("The studio engine returned no audio.");
       setTakes(out);
       setChosen(out[0]!.url);
@@ -84,7 +92,7 @@ export function StudioEnginePanel({
 
   const take = takes.find((t) => t.url === chosen) ?? null;
 
-  async function stems(onStage: (s: string) => void): Promise<RoleStems | null> {
+  async function stems(onStage: (s: string) => void): Promise<Split | null> {
     if (!take?.id) return null;
     try {
       onStage("Splitting into stems");
@@ -92,12 +100,16 @@ export function StudioEnginePanel({
         onStage(`Splitting into stems: ${s.toLowerCase()}`),
       );
       const out: RoleStems = {};
+      let vocals: Stereo | null = null;
       let i = 0;
       for (const p of parts) {
         onStage(`Downloading stems (${++i}/${parts.length})`);
-        out[p.role] = add(out[p.role], await decode(await fetchAudio(p.url), `${p.source}.flac`));
+        const audio = await decode(await fetchAudio(p.url), `${p.source}.flac`);
+        // A sung take's vocal becomes the lead vocal; in an instrumental it is a melodic part.
+        if (take.vocal && p.source === "vocals") vocals = audio;
+        else out[p.role] = add(out[p.role], audio);
       }
-      return Object.keys(out).length ? out : null;
+      return Object.keys(out).length ? { stems: out, vocals } : null;
     } catch (e) {
       toast.message(
         `Mastering the full take instead of stems: ${e instanceof Error ? e.message : "stems unavailable"}`,
@@ -109,17 +121,17 @@ export function StudioEnginePanel({
   return (
     <section className="mt-6 border border-primary/40 bg-card p-5 md:p-7">
       <p className="section-label">Studio engine</p>
-      <h2 className="mt-2 text-2xl">Recorded-quality takes</h2>
+      <h2 className="mt-2 text-2xl">{song ? "Recorded full song" : "Recorded-quality takes"}</h2>
       <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
-        ACE-Step 1.5, an open-source music model, records full instrumentals from your brief on free
-        Hugging Face GPUs. Pick a take, and SayMaster splits it into stems (HT-Demucs), mixes them
-        with room for your vocal and masters it. Free GPU time is limited per connection each day;
-        the synth sketch is always available.
+        {song
+          ? "ACE-Step 1.5 XL, an open-source music model, records the whole song in one pass on free Hugging Face GPUs, following your arrangement section by section. Add lyrics and it sings a guide vocal. SayMaster then splits it into stems (HT-Demucs), mixes and masters it."
+          : "ACE-Step 1.5 XL, an open-source music model, records full instrumentals from your brief on free Hugging Face GPUs. Pick a take, and SayMaster splits it into stems (HT-Demucs), mixes them with room for your vocal and masters it."}{" "}
+        Free GPU time is limited per connection each day; the synth sketch is always available.
       </p>
 
       <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">
-        <span className="text-muted-foreground">Length</span>
-        {LENGTHS.map((s) => (
+        {!song && <span className="text-muted-foreground">Length</span>}
+        {(song ? [] : LENGTHS).map((s) => (
           <button
             key={s}
             type="button"
@@ -188,14 +200,33 @@ export function StudioEnginePanel({
       {take && (
         <SayMasterPanel
           title="Stem mix and master"
-          description="The chosen take is split into drums, bass and music stems. Each is processed on its own, mixed with a gap left for your vocal and mastered with a true-peak limiter. You get a vocal-ready beat, a clean version, the stems and a measurement report."
-          action="Mix and master this take"
+          description={
+            take.vocal
+              ? "The song is split into vocal, drums, bass and music stems. The vocal gets SayMaster's vocal chain, the music ducks only while it sings, and the record is mastered with a true-peak limiter. You get the main version, instrumental, acapella, the stems and a measurement report."
+              : "The chosen take is split into drums, bass and music stems. Each is processed on its own, mixed with a gap left for your vocal and mastered with a true-peak limiter. You get a vocal-ready beat, a clean version, the stems and a measurement report."
+          }
+          action={song ? "Mix and master the song" : "Mix and master this take"}
           defaultPreset={brief.preset}
           prepare={async (p, onStage) => {
             onStage("Downloading the take");
             const original = await fetchAudio(take.url);
             const mix = await decode(original, "take.flac");
             const split = await stems(onStage);
+            if (split?.vocals) {
+              return {
+                before: original,
+                job: {
+                  kind: "song",
+                  name: slugify(spec.title),
+                  sr: MASTER_RATE,
+                  preset: p,
+                  bpm: spec.bpm,
+                  stems: split.stems,
+                  leads: [split.vocals],
+                  backs: [],
+                },
+              };
+            }
             return {
               before: original,
               job: {
@@ -203,7 +234,7 @@ export function StudioEnginePanel({
                 name: slugify(spec.title),
                 sr: MASTER_RATE,
                 preset: p,
-                stems: split ?? { mix },
+                stems: split?.stems ?? { mix },
                 reference: mix,
               },
             };
